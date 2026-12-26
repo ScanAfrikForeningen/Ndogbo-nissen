@@ -4,13 +4,16 @@ import sqlite3
 from datetime import datetime
 from functools import wraps
 
-from flask import Flask, g, redirect, render_template, request, session, url_for, flash
+from flask import Flask, g, redirect, render_template, request, session, url_for, flash, make_response
 from werkzeug.security import check_password_hash, generate_password_hash
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-secret-change-me")
+app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY")
+if not app.config["SECRET_KEY"] or len(app.config["SECRET_KEY"]) < 32 or app.config["SECRET_KEY"] == "dev-secret-change-me":
+    raise RuntimeError("Configure a strong SECRET_KEY before starting")
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=os.environ.get("ALLOW_INSECURE_LOCAL_HTTP") != "1")
 app.config["DATABASE"] = os.environ.get("DATABASE_PATH", "chat.db")
-app.config["ADMIN_INVITE_KEY"] = os.environ.get("ADMIN_INVITE_KEY", "admin-invite-key")
+app.config["ADMIN_INVITE_KEY"] = os.environ.get("ADMIN_INVITE_KEY")
 
 
 def get_db():
@@ -63,7 +66,8 @@ def init_db():
 def login_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
-        if "user_id" not in session:
+        if g.user is None:
+            session.clear()
             return redirect(url_for("login"))
         return view(*args, **kwargs)
 
@@ -137,6 +141,7 @@ def register():
         )
         db.commit()
 
+        session.clear()
         session["user_id"] = user_id
         flash("Welcome! Your account is ready.")
         return redirect(url_for("chat"))
@@ -157,6 +162,7 @@ def login():
             flash("Invalid credentials.")
             return render_template("login.html")
 
+        session.clear()
         session["user_id"] = user["id"]
         return redirect(url_for("chat"))
 
@@ -207,7 +213,9 @@ def admin_invite():
         admin_key = request.form.get("admin_key", "")
         invited_email = request.form.get("invited_email", "").strip().lower() or None
 
-        if admin_key != app.config["ADMIN_INVITE_KEY"]:
+        if (not app.config["ADMIN_INVITE_KEY"] or len(app.config["ADMIN_INVITE_KEY"]) < 32
+                or len(admin_key) > 1024
+                or not secrets.compare_digest(admin_key.encode("utf-8"), app.config["ADMIN_INVITE_KEY"].encode("utf-8"))):
             flash("Invalid admin key.")
         elif invited_email and "@" not in invited_email:
             flash("Invited email must be valid, or blank for open invite.")
@@ -220,16 +228,9 @@ def admin_invite():
             get_db().commit()
             generated_code = code
 
-    invites = get_db().execute(
-        """
-        SELECT code, invited_email, created_at, used_at, used_by
-        FROM invites
-        ORDER BY id DESC
-        LIMIT 25
-        """
-    ).fetchall()
-
-    return render_template("admin_invite.html", generated_code=generated_code, invites=invites)
+    response = make_response(render_template("admin_invite.html", generated_code=generated_code, invites=[]))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 with app.app_context():
@@ -237,4 +238,4 @@ with app.app_context():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5000, debug=False)
